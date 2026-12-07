@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { supabase } from '../supabase';
 import { ProjectContext } from '../context/ProjectContext';
+import { getBillPreviewUrl } from '../services/billStorage';
 
 export default function Transactions() {
   const [searchTerm, setSearchTerm] = useState('');
@@ -59,7 +60,21 @@ export default function Transactions() {
       ]);
 
       if (!txnsErr && txns) {
-        setTransactions(txns);
+        const previewCache = new Map();
+        const transactionsWithPreview = await Promise.all(txns.map(async (txn) => {
+          if (!txn.bill_image_url) return { ...txn, billPreviewUrl: null };
+          if (!previewCache.has(txn.bill_image_url)) {
+            previewCache.set(
+              txn.bill_image_url,
+              getBillPreviewUrl(txn.bill_image_url).catch((previewError) => {
+                console.error('Could not resolve historical bill preview:', previewError);
+                return txn.bill_image_url;
+              })
+            );
+          }
+          return { ...txn, billPreviewUrl: await previewCache.get(txn.bill_image_url) };
+        }));
+        setTransactions(transactionsWithPreview);
       }
 
       // Calculate Summary Stats
@@ -106,7 +121,7 @@ export default function Transactions() {
       t.products?.name || 'Unknown',
       t.type,
       t.qty,
-      t.bill_image_url || ''
+      t.billPreviewUrl || t.bill_image_url || ''
     ]);
 
     const csvContent = "data:text/csv;charset=utf-8," 
@@ -234,7 +249,7 @@ export default function Transactions() {
                     <td className="p-4">
                       {txn.bill_image_url ? (
                         <a 
-                          href={txn.bill_image_url} 
+                          href={txn.billPreviewUrl || txn.bill_image_url}
                           target="_blank" 
                           rel="noopener noreferrer" 
                           className="text-blue-600 hover:text-blue-800 font-bold hover:underline text-xs"

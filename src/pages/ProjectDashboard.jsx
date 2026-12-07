@@ -51,6 +51,7 @@ export default function ProjectDashboard({ user }) {
   const [newProductName, setNewProductName] = useState('');
   const [isRenamingProduct, setIsRenamingProduct] = useState(false);
   const [renameMessage, setRenameMessage] = useState('');
+  const [renameRefreshWarning, setRenameRefreshWarning] = useState('');
   const [renameError, setRenameError] = useState('');
   const [renameConflictMatches, setRenameConflictMatches] = useState([]);
   const [renameConfirmationOpen, setRenameConfirmationOpen] = useState(false);
@@ -76,6 +77,7 @@ export default function ProjectDashboard({ user }) {
 
     setRenameError('');
     setRenameMessage('');
+    setRenameRefreshWarning('');
     setRenameConflictMatches([]);
     setIsRenamingProduct(true);
     try {
@@ -84,12 +86,6 @@ export default function ProjectDashboard({ user }) {
         p_new_name: normalizedName
       });
       if (error) throw error;
-
-      setRenameMessage(`Renamed to “${normalizedName}”.`);
-      setRenamingProduct(null);
-      setRenameConfirmationOpen(false);
-      setNewProductName('');
-      await fetchDashboardData();
     } catch (err) {
       console.error('Product rename failed:', err);
       const message = err.message || 'Please try again.';
@@ -101,12 +97,22 @@ export default function ProjectDashboard({ user }) {
         setRenameError("You don't have permission to rename products in this project.");
       } else if (/23505|already|conflict|duplicate/i.test(`${err.code || ''} ${message}`)) {
         const requestedName = normalizedName.toLowerCase();
-        const [productsResult, aliasesResult] = await Promise.all([
-          supabase.from('products').select('id, name').eq('project_id', currentProject.id),
-          supabase.from('product_aliases').select('product_id, alias').eq('project_id', currentProject.id)
-        ]);
+        let productsResult;
+        let aliasesResult;
+        try {
+          [productsResult, aliasesResult] = await Promise.all([
+            supabase.from('products').select('id, name').eq('project_id', currentProject.id),
+            supabase.from('product_aliases').select('product_id, alias').eq('project_id', currentProject.id)
+          ]);
+        } catch (lookupError) {
+          console.error('Could not inspect rename conflict:', lookupError);
+          setRenameError('The name conflicts with an existing product or alias in this project.');
+          setIsRenamingProduct(false);
+          return;
+        }
         if (productsResult.error || aliasesResult.error) {
           setRenameError('The name conflicts with an existing product or alias in this project.');
+          setIsRenamingProduct(false);
           return;
         }
         const productMatches = (productsResult.data || []).filter((product) =>
@@ -126,6 +132,22 @@ export default function ProjectDashboard({ user }) {
       } else {
         setRenameError('This product could not be renamed. Please try again.');
       }
+      setIsRenamingProduct(false);
+      return;
+    }
+
+    setRenameMessage(`Renamed to “${normalizedName}”.`);
+    setRenamingProduct(null);
+    setRenameConfirmationOpen(false);
+    setNewProductName('');
+    try {
+      const refreshed = await fetchDashboardData(true);
+      if (!refreshed) {
+        setRenameRefreshWarning('The product was renamed successfully, but the inventory list could not be refreshed. Reload the dashboard to see the updated name.');
+      }
+    } catch (refreshError) {
+      console.error('Dashboard refresh after product rename failed:', refreshError);
+      setRenameRefreshWarning('The product was renamed successfully, but the inventory list could not be refreshed. Reload the dashboard to see the updated name.');
     } finally {
       setIsRenamingProduct(false);
     }
@@ -319,26 +341,25 @@ export default function ProjectDashboard({ user }) {
   const [searchTerm, setSearchTerm] = useState('');
 
   // Dashboard data fetching
-  const fetchDashboardData = useCallback(async () => {
-    if (!currentProject?.id) return;
+  const fetchDashboardData = useCallback(async (reportFailure = false) => {
+    if (!currentProject?.id) return false;
     
     try {
-      const [
-        { data: products },
-        { data: stock },
-        { data: transactions },
-        { data: alertsData }
-      ] = await Promise.all([
+      const [productsResult, stockResult, transactionsResult, alertsResult] = await Promise.all([
         supabase.from('products').select('*').eq('project_id', currentProject.id),
         supabase.from('stock').select('*').eq('project_id', currentProject.id),
         supabase.from('transactions').select('*').eq('project_id', currentProject.id),
         supabase.from('alerts').select('*').eq('project_id', currentProject.id).eq('status', 'active')
       ]);
 
-      const prods = products || [];
-      const stks = stock || [];
-      const txns = transactions || [];
-      const alrts = alertsData || [];
+      const queryError = [productsResult, stockResult, transactionsResult, alertsResult]
+        .find((result) => result.error)?.error;
+      if (queryError && reportFailure) throw queryError;
+
+      const prods = productsResult.data || [];
+      const stks = stockResult.data || [];
+      const txns = transactionsResult.data || [];
+      const alrts = alertsResult.data || [];
 
       const stockTableData = stks.map(s => {
         const p = prods.find(p => p.id === s.product_id) || {};
@@ -424,8 +445,10 @@ export default function ProjectDashboard({ user }) {
           totalValue: formattedVal
         }
       });
+      return !queryError;
     } catch (err) {
       console.error('Error fetching dashboard data:', err);
+      return false;
     }
   }, [currentProject?.id]);
 
@@ -772,6 +795,7 @@ export default function ProjectDashboard({ user }) {
               <h2 className="text-base font-bold text-slate-800 font-heading">Current Stock</h2>
               <p className="text-xs text-slate-400">View current quantities and alert thresholds for this warehouse</p>
               {renameMessage && <p role="status" className="text-xs text-green-700 mt-1">{renameMessage}</p>}
+              {renameRefreshWarning && <p role="status" className="text-xs text-amber-700 mt-1">{renameRefreshWarning}</p>}
             </div>
             <div className="relative">
               <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
@@ -893,6 +917,7 @@ export default function ProjectDashboard({ user }) {
                               onClick={() => {
                                 setRenameError('');
                                 setRenameMessage('');
+                                setRenameRefreshWarning('');
                                 setRenameConflictMatches([]);
                                 setRenameConfirmationOpen(false);
                                 setRenamingProduct(item);
