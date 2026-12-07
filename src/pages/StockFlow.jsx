@@ -1,4 +1,4 @@
-import { useState, useEffect, useContext } from 'react';
+import { useState, useContext, useRef } from 'react';
 import { 
   UploadCloud, 
   FileText, 
@@ -6,11 +6,9 @@ import {
   Loader2, 
   Plus, 
   Trash2, 
-  Edit2, 
   Lightbulb, 
   Ruler, 
   ShieldCheck, 
-  Image as ImageIcon,
   AlertTriangle
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
@@ -21,6 +19,8 @@ import Papa from "papaparse";
 import { extractExcelWithGemini } from "../services/geminiExcel";
 import { resolveItemQuantity } from "../services/quantityResolver";
 import { isLowStock } from "../services/stockStatus";
+import { billAttemptSignature, billRowsSignature, findBillRequestAttempt, findLatestBillAttempt, saveBillAttempt } from "../services/billProcessingAttempt";
+import { getBillPreviewUrl } from "../services/billStorage";
 
 async function notifyLowStockEmail(productId, projectId, qty, threshold) {
   if (!isLowStock(qty, threshold)) return;
@@ -40,15 +40,26 @@ async function notifyLowStockEmail(productId, projectId, qty, threshold) {
   }
 }
 
-const BILLS_BUCKET = 'bills'; // single source of truth for the bucket name
+const normalizeProductLabel = (value) => (value || '').trim().replace(/\s+/g, ' ').toLowerCase();
+const isDefiniteRpcRejection = (rpcError) => {
+  const code = String(rpcError?.code || '');
+  return code.startsWith('22') || code.startsWith('23') || code === '42501' || code === 'P0001';
+};
 
-export default function StockFlow({ type, user }) {
+export default function StockFlow({ type }) {
   const [step, setStep] = useState(1); // 1: Upload, 2: Loading, 3: Confirm, 4: Success, 5: Processing DB
   const [items, setItems] = useState([]);
   const [error, setError] = useState(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [billImageUrl, setBillImageUrl] = useState(null);
+  const [billImagePath, setBillImagePath] = useState(null);
   const [billFileType, setBillFileType] = useState(null); // 'pdf' | 'image' | null
+  const [billSourceHash, setBillSourceHash] = useState(null);
+  const [retryAttempt, setRetryAttempt] = useState(null);
+  const [pendingMatchReview, setPendingMatchReview] = useState(null);
+  const [matchSelections, setMatchSelections] = useState({});
+  const [completionSaveError, setCompletionSaveError] = useState(null);
+  const itemIdCounter = useRef(0);
   const navigate = useNavigate();
   const { currentProject } = useContext(ProjectContext);
 
@@ -58,17 +69,65 @@ export default function StockFlow({ type, user }) {
   const title = isAdd ? "Upload Bill to Add Stock" : "Upload Bill to Deduct Stock";
   const confirmTitle = isAdd ? "Confirm Extracted Items" : "Confirm Items to Deduct";
 
-  // Reset step when type changes
-  useEffect(() => {
-    setStep(1);
-    setBillImageUrl(null);
-    setBillFileType(null);
-    setError(null);
-    setIsSubmitting(false);
-  }, [type]);
+  const createItemId = () => `bill-item-${++itemIdCounter.current}`;
+  const assignStableItemIds = (importedItems) => importedItems.map((item) => ({
+    ...item,
+    id: createItemId()
+  }));
+
+  const serializeMatchReview = (review) => review && ({
+    projectId: review.projectId,
+    rowSignature: review.rowSignature,
+    products: review.products,
+    aliasesByName: [...review.aliasesByName.entries()].map(([name, aliases]) => [name, [...aliases.entries()]]),
+    resolvedProductIds: [...review.resolvedProductIds.entries()],
+    reviewItems: review.reviewItems
+  });
+
+  const restoreMatchReview = (review, savedRowSignature) => review && ({
+    ...review,
+    rowSignature: review.rowSignature || savedRowSignature,
+    aliasesByName: new Map(review.aliasesByName.map(([name, aliases]) => [name, new Map(aliases)])),
+    resolvedProductIds: new Map(review.resolvedProductIds)
+  });
+
+  const restoreBillAttempt = async (sourceHash) => {
+    const attempt = findLatestBillAttempt(currentProjectId, isAdd ? 'inward' : 'outward', sourceHash);
+    if (!attempt) return false;
+    if (!Array.isArray(attempt.rpcItems) || attempt.rpcItems.length === 0) {
+      throw new Error('The saved bill retry has no bill rows. Its retry data was left unchanged, and no request was started.');
+    }
+    if (attempt.inputSignature !== billRowsSignature(attempt.rows)) {
+      throw new Error('Saved bill retry data does not match its original rows. It was left unchanged; please contact an administrator before submitting this bill again.');
+    }
+
+    const highestItemId = attempt.rows.reduce((highest, item) => {
+      const match = String(item.id || '').match(/^bill-item-(\d+)$/);
+      return match ? Math.max(highest, Number(match[1])) : highest;
+    }, 0);
+    itemIdCounter.current = highestItemId;
+    setItems(attempt.rows);
+    setBillSourceHash(sourceHash);
+    setBillImagePath(attempt.billImagePath || null);
+    setBillFileType(attempt.billFileType || null);
+    setRetryAttempt(attempt);
+    setPendingMatchReview(restoreMatchReview(attempt.matchReview, attempt.inputSignature));
+    setMatchSelections(attempt.confirmedSelections || {});
+
+    if (attempt.billImagePath) {
+      try {
+        setBillImageUrl(await getBillPreviewUrl(attempt.billImagePath));
+      } catch (previewError) {
+        console.error('Could not restore bill preview:', previewError);
+        setBillImageUrl(null);
+      }
+    }
+    setStep(3);
+    return true;
+  };
 
   const compressImage = (file) => {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       if (!file.type.startsWith('image/')) {
         resolve(file); // skip compression for PDFs
         return;
@@ -77,35 +136,49 @@ export default function StockFlow({ type, user }) {
       const img = new Image();
       const reader = new FileReader();
 
+      reader.onerror = () => reject(new Error('The selected image could not be read. Please choose it again.'));
       reader.onload = (e) => {
         img.onload = () => {
-          const canvas = document.createElement('canvas');
-          const maxWidth = 1400;
-          const scale = Math.min(1, maxWidth / img.width);
+          try {
+            const canvas = document.createElement('canvas');
+            const maxWidth = 1400;
+            const scale = Math.min(1, maxWidth / img.width);
 
-          canvas.width = img.width * scale;
-          canvas.height = img.height * scale;
+            canvas.width = img.width * scale;
+            canvas.height = img.height * scale;
 
-          const ctx = canvas.getContext('2d');
-          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            const ctx = canvas.getContext('2d');
+            if (!ctx || !canvas.width || !canvas.height) throw new Error('The selected image could not be prepared for compression.');
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
-          const encode = (quality) => new Promise((done) => canvas.toBlob(done, 'image/jpeg', quality));
-          (async () => {
-            let blob = await encode(0.78);
-            while (blob && blob.size > 3_000_000 && canvas.width > 700) {
-              canvas.width = Math.round(canvas.width * 0.8);
-              canvas.height = Math.round(canvas.height * 0.8);
-              ctx.clearRect(0, 0, canvas.width, canvas.height);
-              ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-              blob = await encode(0.68);
-            }
-            resolve(blob ? new File([blob], file.name.replace(/\.[^.]+$/, '.jpg'), { type: 'image/jpeg' }) : file);
-          })();
+            const encode = (quality) => new Promise((done, fail) => {
+              try {
+                canvas.toBlob((blob) => blob ? done(blob) : fail(new Error('Image encoding failed.')), 'image/jpeg', quality);
+              } catch (encodeError) {
+                fail(encodeError);
+              }
+            });
+            (async () => {
+              let blob = await encode(0.78);
+              while (blob.size > 3_000_000 && canvas.width > 700) {
+                canvas.width = Math.round(canvas.width * 0.8);
+                canvas.height = Math.round(canvas.height * 0.8);
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+                ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                blob = await encode(0.68);
+              }
+              resolve(new File([blob], file.name.replace(/\.[^.]+$/, '.jpg'), { type: 'image/jpeg' }));
+            })().catch((compressionError) => reject(new Error(compressionError.message || 'Image compression failed. Please choose another image.')));
+          } catch (compressionError) {
+            reject(new Error(compressionError.message || 'Image compression failed. Please choose another image.'));
+          }
         };
 
+        img.onerror = () => reject(new Error('The selected image could not be decoded. Please choose another image.'));
         img.src = e.target.result;
       };
 
+      reader.onabort = () => reject(new Error('Reading the selected image was cancelled. Please choose it again.'));
       reader.readAsDataURL(file);
     });
   };
@@ -137,47 +210,27 @@ export default function StockFlow({ type, user }) {
     return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
   };
 
-  const checkDuplicateBill = async (file, isAdd, projectId) => {
-    if (!projectId || !file) return { isDuplicate: false };
-
+  const getBillSourceHash = async (file) => {
     try {
-      const contentHash = await calculateFileHash(file);
-      const dbTxnType = isAdd ? 'inward' : 'outward';
-
-      const { data: existingTxns, error } = await supabase
-        .from('transactions')
-        .select('id, timestamp, type, bill_image_url')
-        .eq('project_id', projectId)
-        .eq('type', dbTxnType)
-        .ilike('bill_image_url', `%${contentHash}%`)
-        .limit(1);
-
-      if (error) {
-        console.error('Error checking duplicate bill:', error);
-        return { isDuplicate: false, contentHash };
-      }
-
-      if (existingTxns && existingTxns.length > 0) {
-        const existing = existingTxns[0];
-        const txnDate = new Date(existing.timestamp).toLocaleDateString('en-US', {
-          year: 'numeric',
-          month: 'short',
-          day: 'numeric'
-        });
-        const typeLabel = isAdd ? 'stock addition' : 'stock deduction';
-        return {
-          isDuplicate: true,
-          message: `Duplicate Bill Detected: This bill was already uploaded for ${typeLabel} on ${txnDate}.`,
-          existing,
-          contentHash
-        };
-      }
-
-      return { isDuplicate: false, contentHash };
+      return await calculateFileHash(file);
     } catch (err) {
-      console.error('Error in duplicate check:', err);
-      return { isDuplicate: false };
+      console.error('Could not fingerprint bill file:', err);
+      return null;
     }
+  };
+
+  const resetForNewUpload = (fileType = null) => {
+    setError(null);
+    setItems([]);
+    setBillImageUrl(null);
+    setBillImagePath(null);
+    setBillFileType(fileType);
+    setBillSourceHash(null);
+    setRetryAttempt(null);
+    setPendingMatchReview(null);
+    setMatchSelections({});
+    setCompletionSaveError(null);
+    setStep(2);
   };
 
   const uploadBillImage = async (file) => {
@@ -201,41 +254,10 @@ export default function StockFlow({ type, user }) {
       throw new Error(`Upload failed: ${uploadError.message}`);
     }
 
-    // Try public URL first
-    const { data: publicData } = supabase.storage
-      .from('bills')
-      .getPublicUrl(uniqueFileName);
-
-    if (publicData?.publicUrl) {
-      try {
-        const head = await fetch(
-          publicData.publicUrl,
-          { method: 'HEAD' }
-        );
-
-        if (head.ok) {
-          return publicData.publicUrl;
-        }
-      } catch {
-        // fall through to signed URL
-      }
-    }
-
-    // Fallback to signed URL
-    const { data: signedData, error: signedErr } =
-      await supabase.storage
-        .from('bills')
-        .createSignedUrl(uniqueFileName, 60 * 60);
-
-    if (signedErr) {
-      console.error('Signed URL error:', signedErr);
-
-      throw new Error(
-        `Could not generate a preview URL: ${signedErr.message}`
-      );
-    }
-
-    return signedData.signedUrl;
+    return {
+      objectPath: uniqueFileName,
+      previewUrl: await getBillPreviewUrl(uniqueFileName)
+    };
   };
 
   const callBillExtraction = async (base64, mimeType) => {
@@ -258,9 +280,11 @@ export default function StockFlow({ type, user }) {
   };
 
   const handleFileUpload = async (e) => {
-    const file = e.target.files[0];
+    const input = e.currentTarget;
+    const file = input.files?.[0];
 
     if (!file) return;
+    input.value = '';
 
     if (!currentProjectId) {
       alert(
@@ -269,24 +293,31 @@ export default function StockFlow({ type, user }) {
       return;
     }
 
-    const dupCheck = await checkDuplicateBill(file, isAdd, currentProjectId);
-
-    if (dupCheck?.isDuplicate) {
-      alert(dupCheck.message);
-      e.target.value = '';
+    resetForNewUpload(getFileKind(file));
+    const sourceHash = await getBillSourceHash(file);
+    if (!sourceHash) {
+      setError('Could not verify this bill file. Please try again.');
+      alert('Could not verify this bill file. Please try again.');
+      setStep(1);
       return;
     }
 
-    setError(null);
-    setBillImageUrl(null);
-    setBillFileType(getFileKind(file));
-    setStep(2);
+    try {
+      if (await restoreBillAttempt(sourceHash)) return;
+    } catch (restoreError) {
+      setError(restoreError.message || 'Saved bill retry data could not be read. No new request was started.');
+      setStep(1);
+      return;
+    }
+
+    setBillSourceHash(sourceHash);
 
     try {
         const compressedFile = await compressImage(file);
         if (compressedFile.size > 3_000_000) throw new Error('File exceeds the 3 MB upload limit. Please choose a smaller image.');
-        const uploadedBillImageUrl = await uploadBillImage(compressedFile);
-        setBillImageUrl(uploadedBillImageUrl);
+        const uploadedBill = await uploadBillImage(compressedFile);
+        setBillImagePath(uploadedBill.objectPath);
+        setBillImageUrl(uploadedBill.previewUrl);
         const buffer = await compressedFile.arrayBuffer();
         const bytes = new Uint8Array(buffer);
         let binary = '';
@@ -294,12 +325,11 @@ export default function StockFlow({ type, user }) {
         const mimeType = compressedFile.type || (getFileKind(file) === 'pdf' ? 'application/pdf' : 'image/jpeg');
         const parsedItems = await callBillExtraction(btoa(binary), mimeType);
 
-        const newItems = (Array.isArray(parsedItems) ? parsedItems : []).map(
-          (item, index) => {
+        const newItems = assignStableItemIds((Array.isArray(parsedItems) ? parsedItems : []).map(
+          (item) => {
             const resolved = resolveItemQuantity(item, isAdd);
 
             return {
-              id: index + 1,
               name: item.name || '',
               qty: resolved.qty,
               requestedQty: item.requested_qty ?? item.requestedQty ?? null,
@@ -309,7 +339,7 @@ export default function StockFlow({ type, user }) {
               unit: item.unit !== undefined && item.unit !== null ? String(item.unit).trim() : ''
             };
           }
-        );
+        ));
 
         if (!newItems || newItems.length === 0) {
           setError('Could not read any items from bill. Please try again.');
@@ -343,9 +373,11 @@ export default function StockFlow({ type, user }) {
   };
 
   const handleExcelUpload = async (e) => {
-    const file = e.target.files[0];
+    const input = e.currentTarget;
+    const file = input.files?.[0];
 
     if (!file) return;
+    input.value = '';
 
     if (!currentProjectId) {
       alert(
@@ -354,16 +386,24 @@ export default function StockFlow({ type, user }) {
       return;
     }
 
-    const dupCheck = await checkDuplicateBill(file, isAdd, currentProjectId);
-
-    if (dupCheck?.isDuplicate) {
-      alert(dupCheck.message);
-      e.target.value = '';
+    resetForNewUpload();
+    const sourceHash = await getBillSourceHash(file);
+    if (!sourceHash) {
+      setError('Could not verify this bill file. Please try again.');
+      alert('Could not verify this bill file. Please try again.');
+      setStep(1);
       return;
     }
 
-    setError(null);
-    setStep(2);
+    try {
+      if (await restoreBillAttempt(sourceHash)) return;
+    } catch (restoreError) {
+      setError(restoreError.message || 'Saved bill retry data could not be read. No new request was started.');
+      setStep(1);
+      return;
+    }
+
+    setBillSourceHash(sourceHash);
 
     const extension =
       file.name
@@ -392,7 +432,7 @@ export default function StockFlow({ type, user }) {
               return;
             }
 
-            setItems(imported);
+            setItems(assignStableItemIds(imported));
             setStep(3);
 
           } catch (err) {
@@ -454,7 +494,7 @@ export default function StockFlow({ type, user }) {
           return;
         }
 
-        setItems(imported);
+        setItems(assignStableItemIds(imported));
         setStep(3);
 
       } catch (err) {
@@ -471,401 +511,260 @@ export default function StockFlow({ type, user }) {
   };
 
   const handleConfirm = async () => {
-    console.log('handleConfirm triggered', new Date().toISOString());
-
-    if (!currentProjectId) {
-      alert(
-        'No project selected. Please contact your administrator.'
-      );
-      return;
-    }
-
-    if (isSubmitting) return;
+    if (!currentProjectId || isSubmitting) return;
     setIsSubmitting(true);
-
     setStep(5);
+    let rpcStarted = false;
+    let rpcDefinitelyRejected = false;
+    let rpcSucceeded = false;
+    let completionStatusSaved = true;
+    let retryingCommittedAttempt = false;
+    let activeAttempt = null;
 
     try {
-      const currentUserId =
-        user?.id;
-
-      const now =
-        new Date().toISOString();
-
-      for (const item of items) {
-        if (
-          !item.name?.trim() ||
-          item.qty <= 0
-        ) {
-          continue;
+      if (!/^[0-9a-f]{64}$/i.test(billSourceHash || '')) throw new Error('The bill file hash is missing. Re-upload the file before processing.');
+      for (const [index, item] of items.entries()) {
+        const row = index + 1;
+        const name = String(item.name ?? '').trim();
+        const unit = String(item.unit ?? '').trim();
+        const qtyText = String(item.qty ?? '').trim();
+        const qtyPattern = /^[+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+        const qty = Number(qtyText);
+        if (!name) throw new Error(`Row ${row}: enter a product name or delete the blank row.`);
+        if (!qtyPattern.test(qtyText) || !Number.isFinite(qty) || qty <= 0) {
+          throw new Error(`Row ${row} (“${name}”): enter a finite quantity greater than zero.`);
         }
+        if (!unit) throw new Error(`Row ${row} (“${name}”): enter a unit.`);
+      }
+      if (!items.length) throw new Error('Add and complete at least one bill row before processing.');
 
-        console.log('saving item:', item.name, 'qty:', item.qty);
+      const operation = isAdd ? 'inward' : 'outward';
+      const inputSignature = billRowsSignature(items);
+      const activeMatchReview = pendingMatchReview?.projectId === currentProjectId
+        && pendingMatchReview.rowSignature === inputSignature
+        ? pendingMatchReview
+        : null;
+      if (pendingMatchReview && !activeMatchReview) {
+        setPendingMatchReview(null);
+        setMatchSelections({});
+      }
+      const currentSelections = activeMatchReview ? matchSelections : {};
+      const selections = Object.fromEntries(
+        Object.entries(currentSelections).filter(([, id]) => id).sort(([a], [b]) => a.localeCompare(b))
+      );
+      const isSameSavedAttempt = retryAttempt
+        && retryAttempt.projectId === currentProjectId
+        && retryAttempt.operation === operation
+        && retryAttempt.sourceHash === billSourceHash
+        && retryAttempt.inputSignature === inputSignature
+        && JSON.stringify(selections) === JSON.stringify(retryAttempt.confirmedSelections || {});
+      retryingCommittedAttempt = Boolean(completionSaveError && isSameSavedAttempt);
 
-        const trimmedName = item.name.trim();
+      let resolvedProductIds;
+      let payloadItems;
+      if (activeMatchReview) {
+        const unresolved = activeMatchReview.reviewItems.find((row) => !currentSelections[row.itemId]);
+        if (unresolved) throw new Error(`Choose a product for “${unresolved.billName}” or cancel processing.`);
+        resolvedProductIds = new Map(activeMatchReview.resolvedProductIds);
+        activeMatchReview.reviewItems.forEach((row) => resolvedProductIds.set(row.itemId, currentSelections[row.itemId]));
+      }
 
-        // ─────────────────────────────
-        // Step 1: Find product
-        // ─────────────────────────────
-
-        const {
-          data: existingProducts,
-          error: findErr
-        } = await supabase
-          .from('products')
-          .select('id')
-          .ilike(
-            'name',
-            trimmedName
-          )
-          .eq(
-            'project_id',
-            currentProjectId
-          )
-          .limit(1);
-
-        if (findErr) {
-          console.error('Error finding product:', findErr);
-        }
-
-        let productId = existingProducts?.[0]?.id;
-
-        // ─────────────────────────────
-        // Step 2: Product exists or needs insert
-        // ─────────────────────────────
-
-        if (productId) {
-          // Product already exists: silently use existing product_id
-          console.log(`Product "${trimmedName}" exists (id: ${productId}). Reusing product silently.`);
-        } else {
-          // Product does not exist
-          if (!isAdd) {
-            alert(
-              `Cannot deduct: "${trimmedName}" not found in this project's inventory.`
-            );
-
-            setIsSubmitting(false);
-            setStep(3);
-            return;
+      if (isSameSavedAttempt) {
+        payloadItems = retryAttempt.rpcItems;
+      } else {
+        if (!activeMatchReview) {
+          const [productsResult, aliasesResult] = await Promise.all([
+            supabase.from('products').select('id, name').eq('project_id', currentProjectId),
+            supabase.from('product_aliases').select('product_id, alias').eq('project_id', currentProjectId)
+          ]);
+          if (productsResult.error) throw productsResult.error;
+          if (aliasesResult.error) throw aliasesResult.error;
+          const products = productsResult.data || [];
+          const aliasesByName = new Map();
+          for (const row of aliasesResult.data || []) {
+            const key = normalizeProductLabel(row.alias);
+            if (!aliasesByName.has(key)) aliasesByName.set(key, new Map());
+            aliasesByName.get(key).set(row.product_id, row.alias);
           }
+          resolvedProductIds = new Map();
+          const reviewItems = [];
+          const unmatchedOutward = [];
 
-          const {
-            data: newProduct,
-            error: prodErr
-          } = await supabase
-            .from('products')
-            .insert({
-              name: trimmedName,
-              unit: item.unit || '',
-              project_id: currentProjectId,
-              category: 'General'
-            })
-            .select('id')
-            .single();
+          for (const item of items) {
+            const name = item.name.trim();
+            const normalized = normalizeProductLabel(name);
+            const currentMatches = products.filter((p) => normalizeProductLabel(p.name) === normalized);
+            const aliasMatches = aliasesByName.get(normalized) || new Map();
+            const candidateIds = new Set([...currentMatches.map((p) => p.id), ...aliasMatches.keys()]);
+            const candidates = products.filter((p) => candidateIds.has(p.id));
+            if (candidates.length !== candidateIds.size) throw new Error(`A matching product for “${name}” could not be read in this project.`);
 
-          if (prodErr) {
-            // In case of conflict/race condition where product was inserted, fetch existing product
-            console.warn('Product insert error or conflict, checking existing product:', prodErr);
-            const { data: retryProd } = await supabase
-              .from('products')
-              .select('id')
-              .ilike('name', trimmedName)
-              .eq('project_id', currentProjectId)
-              .maybeSingle();
-
-            if (retryProd?.id) {
-              productId = retryProd.id;
-            } else {
-              throw prodErr;
-            }
-          } else {
-            productId = newProduct.id;
-          }
-        }
-
-        // ─────────────────────────────
-        // Step 3: Fetch current stock
-        // ─────────────────────────────
-
-        const {
-          data: stockRows
-        } = await supabase
-          .from('stock')
-          .select(
-            'current_qty, threshold, low_stock_alerted'
-          )
-          .eq(
-            'product_id',
-            productId
-          )
-          .eq(
-            'project_id',
-            currentProjectId
-          )
-          .limit(1);
-
-        const existingStock =
-          stockRows &&
-            stockRows.length > 0
-            ? stockRows[0]
-            : null;
-
-        const currentQty =
-          existingStock?.current_qty ??
-          0;
-
-        const activeThreshold = existingStock?.threshold ?? 10;
-
-        // ─────────────────────────────
-        // ADD STOCK
-        // ─────────────────────────────
-
-        if (isAdd) {
-          const newQty = currentQty + item.qty;
-
-          console.log('current db qty:', currentQty, 
-                      'adding:', item.qty,
-                      'result will be:', newQty);
-
-          // Update or insert stock table
-          if (existingStock) {
-            // When stock row already EXISTS:
-            // Only update current_qty and last_updated
-            // NEVER touch threshold
-            const { error: stUpdateErr } = await supabase
-              .from('stock')
-              .update({
-                current_qty: newQty,
-                last_updated: now,
-                ...(!isLowStock(newQty, activeThreshold) ? { low_stock_alerted: false } : {})
-              })
-              .eq('product_id', productId)
-              .eq('project_id', currentProjectId);
-
-            if (stUpdateErr) throw stUpdateErr;
-          } else {
-            // When stock row does NOT exist (first time):
-            // Set threshold with default value of 10
-            const { error: stInsertErr } = await supabase
-              .from('stock')
-              .insert({
-                product_id: productId,
-                project_id: currentProjectId,
-                current_qty: item.qty,
-                threshold: 10,
-                last_updated: now
+            if (currentMatches.length === 1 && candidates.length === 1) {
+              resolvedProductIds.set(item.id, currentMatches[0].id);
+            } else if (candidates.length) {
+              reviewItems.push({
+                itemId: item.id,
+                billName: name,
+                candidates: candidates.map((product) => ({
+                  productId: product.id,
+                  productName: product.name,
+                  matchedBy: currentMatches.some((match) => match.id === product.id) ? 'current product name' : 'alias',
+                  alias: currentMatches.some((match) => match.id === product.id) ? null : aliasMatches.get(product.id)
+                }))
               });
-
-            if (stInsertErr) throw stInsertErr;
-          }
-
-          await notifyLowStockEmail(productId, currentProjectId, newQty, activeThreshold);
-
-          // ─────────────────────────────
-          // Resolve active alert if stock
-          // now meets or exceeds threshold
-          // ─────────────────────────────
-
-          if (newQty >= activeThreshold) {
-            try {
-              const { error: resolveErr } =
-                await supabase
-                  .from('alerts')
-                  .update({ status: 'dismissed' })
-                  .eq('product_id', productId)
-                  .eq('project_id', currentProjectId)
-                  .eq('status', 'active');
-
-              if (resolveErr) {
-                console.error(
-                  'Alert resolve failed:',
-                  resolveErr
-                );
-              }
-            } catch (resolveEx) {
-              console.error(
-                'Alert resolve threw:',
-                resolveEx
-              );
+            } else {
+              resolvedProductIds.set(item.id, null);
+              if (!isAdd) unmatchedOutward.push(name);
             }
           }
-
-          await supabase
-            .from('transactions')
-            .insert({
-              product_id:
-                productId,
-
-              project_id:
-                currentProjectId,
-
-              type:
-                'inward',
-
-              qty:
-                item.qty,
-
-              bill_image_url:
-                billImageUrl,
-
-              confirmed_by:
-                currentUserId,
-
-              timestamp:
-                now
-            });
-
-        } else {
-
-          // ─────────────────────────────
-          // DEDUCT STOCK
-          // ─────────────────────────────
-
-          if (
-            currentQty -
-            item.qty <
-            0
-          ) {
-            alert(
-              `Cannot deduct ${item.qty} of "${item.name}" — only ${currentQty} in stock.`
-            );
-
+          if (unmatchedOutward.length) {
+            throw new Error(`Cannot deduct: ${unmatchedOutward.map((name) => `“${name}”`).join(', ')} not found in this project's inventory. No bill changes were made.`);
+          }
+          if (reviewItems.length) {
+            setPendingMatchReview({ projectId: currentProjectId, rowSignature: inputSignature, products, aliasesByName, resolvedProductIds, reviewItems });
+            const canRestoreChoices = retryAttempt?.sourceHash === billSourceHash
+              && retryAttempt?.inputSignature === inputSignature;
+            setMatchSelections(canRestoreChoices ? retryAttempt.confirmedSelections || {} : {});
             setIsSubmitting(false);
             setStep(3);
             return;
           }
+        }
 
-          const newQty = currentQty - item.qty;
+        payloadItems = items.map((item) => ({
+          product_id: resolvedProductIds.get(item.id) || null,
+          name: item.name.trim(),
+          unit: String(item.unit).trim(),
+          qty: String(item.qty).trim(),
+          price: String(item.price ?? '')
+        }));
+        if (!isAdd && payloadItems.some((item) => !item.product_id)) throw new Error('Every outward bill row must match an existing product.');
+      }
 
-          if (existingStock) {
-            const { error: stDeductErr } = await supabase
-              .from('stock')
-              .update({
-                current_qty: newQty,
-                last_updated: now,
-                ...(!isLowStock(newQty, activeThreshold) ? { low_stock_alerted: false } : {})
-              })
-              .eq('product_id', productId)
-              .eq('project_id', currentProjectId);
+      const requestSignature = billAttemptSignature(currentProjectId, operation, billSourceHash, billImagePath, payloadItems, inputSignature);
+      const previousAttempt = isSameSavedAttempt
+        ? retryAttempt
+        : findBillRequestAttempt(currentProjectId, operation, billSourceHash, requestSignature);
+      activeAttempt = {
+        version: 1,
+        projectId: currentProjectId,
+        operation,
+        sourceHash: billSourceHash,
+        inputSignature,
+        requestSignature,
+        idempotencyKey: previousAttempt?.idempotencyKey || crypto.randomUUID(),
+        rpcItems: payloadItems,
+        rows: items,
+        billImagePath,
+        billFileType,
+        matchReview: serializeMatchReview(activeMatchReview),
+        confirmedSelections: selections,
+        status: 'pending',
+        createdAt: previousAttempt?.createdAt || Date.now()
+      };
+      try {
+        // Persist pending state on both first submissions and retries. Existing
+        // attempts retain their original key and exact confirmed RPC payload.
+        saveBillAttempt(activeAttempt);
+      } catch (storageError) {
+        throw Object.assign(new Error('Vyavastha could not save a safe retry record in this browser. No new RPC request was sent.'), {
+          code: 'ATTEMPT_STORAGE_FAILED',
+          cause: storageError
+        });
+      }
+      setRetryAttempt(activeAttempt);
 
-            if (stDeductErr) throw stDeductErr;
-          }
+      rpcStarted = true;
+      const { data, error: rpcError } = await supabase.rpc('process_stock_bill', {
+        p_project_id: currentProjectId,
+        p_operation: operation,
+        p_items: payloadItems,
+        p_bill_image_url: billImagePath,
+        p_idempotency_key: activeAttempt.idempotencyKey,
+        p_source_hash: billSourceHash
+      });
+      if (rpcError) {
+        rpcDefinitelyRejected = isDefiniteRpcRejection(rpcError);
+        throw rpcError;
+      }
 
-          await notifyLowStockEmail(productId, currentProjectId, newQty, activeThreshold);
-
-          // ─────────────────────────────
-          // Step 7: Log transaction
-          // ─────────────────────────────
-
-          const {
-            error: transactionErr
-          } = await supabase
-            .from('transactions')
-            .insert({
-              product_id:
-                productId,
-
-              project_id:
-                currentProjectId,
-
-              type:
-                'outward',
-
-              qty:
-                item.qty,
-
-              bill_image_url:
-                billImageUrl,
-
-              confirmed_by:
-                currentUserId,
-
-              timestamp:
-                now
-            });
-
-          if (transactionErr) {
-            console.error(
-              'Transaction logging failed:',
-              transactionErr
-            );
-          }
-
-          // ─────────────────────────────
-          // Step 8: LOW STOCK ALERT
-          // ─────────────────────────────
-
-          if (isLowStock(newQty, activeThreshold)) {
-
-            console.log(
-              'LOW STOCK CONDITION TRIGGERED',
-              {
-                productId,
-                projectId:
-                  currentProjectId,
-                currentQty:
-                  newQty,
-                threshold: activeThreshold
-              }
-            );
-
-            // Check if active alert already exists
-            const { data: existingAlert, error: alertCheckErr } = 
-              await supabase
-                .from('alerts')
-                .select('id')
-                .eq('product_id', productId)
-                .eq('project_id', currentProjectId)
-                .eq('status', 'active')
-                .maybeSingle()
-
-            console.log('existing alert check:', existingAlert, alertCheckErr)
-
-            if (!existingAlert) {
-              // No active alert — create one
-              const { error: alertInsertErr } = await supabase
-                .from('alerts')
-                .insert({
-                  product_id: productId,
-                  project_id: currentProjectId,
-                  status: 'active',
-                  triggered_at: now
-                })
-
-              if (alertInsertErr) {
-                console.error('Alert insert error:', alertInsertErr)
-              } else {
-                console.log('New low-stock alert created')
-              }
-            } else {
-              console.log('Alert already exists, skip email')
-            }
-
-          }
+      rpcSucceeded = true;
+      activeAttempt = { ...activeAttempt, status: 'completed', result: data };
+      try {
+        saveBillAttempt(activeAttempt);
+        setRetryAttempt(activeAttempt);
+        setCompletionSaveError(null);
+      } catch (completionError) {
+        // The database is already committed. Keep the in-memory and persisted
+        // pending attempt so a retry reuses this key and exact payload.
+        activeAttempt = { ...activeAttempt, status: 'pending' };
+        completionStatusSaved = false;
+        setRetryAttempt(activeAttempt);
+        setCompletionSaveError('Database processing succeeded, but this browser could not save the completion status. Retry this exact request safely to confirm the saved result.');
+        setIsSubmitting(false);
+        console.error('Bill committed, but local completion status could not be saved:', completionError);
+      }
+      await Promise.all((data?.email_candidates || []).map((candidate) =>
+        notifyLowStockEmail(candidate.product_id, currentProjectId, candidate.current_qty, candidate.threshold)
+      ));
+      if (completionStatusSaved) {
+        setPendingMatchReview(null);
+        setMatchSelections({});
+      }
+      setIsSubmitting(false);
+      setStep(4);
+      if (completionStatusSaved) setTimeout(() => navigate('/dashboard'), 3000);
+    } catch (err) {
+      console.error('Atomic bill processing failed:', err);
+      if (rpcSucceeded) {
+        setCompletionSaveError('Database processing succeeded. The browser could not finish saving local status; retry this exact request to retrieve the original result safely.');
+        setIsSubmitting(false);
+        setStep(4);
+        return;
+      }
+      if (retryingCommittedAttempt) {
+        setCompletionSaveError('Database processing already succeeded. This retry could not confirm or save its local status; retry the exact request again when available.');
+        setIsSubmitting(false);
+        setStep(4);
+        return;
+      }
+      if (rpcDefinitelyRejected && activeAttempt) {
+        try {
+          activeAttempt = { ...activeAttempt, status: 'rejected' };
+          saveBillAttempt(activeAttempt);
+          setRetryAttempt(activeAttempt);
+        } catch (storageError) {
+          console.error('Could not update local bill retry status:', storageError);
         }
       }
 
-      // ─────────────────────────────
-      // SUCCESS
-      // ─────────────────────────────
-
-      setStep(4);
-
-      setTimeout(() => {
-        navigate('/dashboard');
-      }, 3000);
-
-    } catch (err) {
-
-      console.error(
-        'Stock operation failed:',
-        err
-      );
-
-      alert(
-        'An error occurred while saving. Please try again.'
-      );
-
+      const message = (err?.message || '').toLowerCase();
+      const userMessage = rpcStarted && !rpcDefinitelyRejected && !rpcSucceeded
+        ? err?.code === '42883'
+          ? 'Bill processing is not available yet. The process_stock_bill migration must be applied. The saved retry remains pending with its original key.'
+          : 'Vyavastha could not confirm the RPC result. The attempt remains pending; retry the same request to let database idempotency check whether it already completed.'
+        : err?.code === 'ATTEMPT_STORAGE_FAILED'
+          ? err.message
+          : err?.code === '42P01' || (message.includes('product_aliases') && message.includes('does not exist'))
+            ? 'Product aliases are unavailable. Ask an administrator to apply the product alias migration.'
+            : message.includes('permission') || err?.code === '42501'
+              ? "You don't have permission to process bills for this project."
+              : message.includes('unit')
+                ? 'The bill unit does not match the product unit, or a new product is missing its unit. No bill changes were committed.'
+                : message.includes('insufficient stock')
+                  ? 'There is not enough stock for one or more items. No bill changes were committed.'
+                  : message.includes('already processed')
+                    ? 'This bill file was already processed. No new stock changes were applied.'
+                    : message.includes('alias')
+                      ? 'A product name conflicts with an existing alias in this project. No bill changes were committed.'
+                      : message.includes('duplicate') || message.includes('already exists')
+                        ? 'A product with this name already exists in this project. No bill changes were committed.'
+                        : rpcDefinitelyRejected
+                          ? 'The database rejected this bill request and rolled back its transaction. Review the validation message and try again.'
+                          : rpcStarted
+                          ? 'Vyavastha could not confirm the RPC result. The attempt remains pending; retry the same request to check its result safely.'
+                          : err?.message || 'The bill could not be prepared. No bill changes were made.';
+      alert(userMessage);
       setIsSubmitting(false);
       setStep(3);
     }
@@ -876,6 +775,8 @@ export default function StockFlow({ type, user }) {
     field,
     value
   ) => {
+    setPendingMatchReview(null);
+    setMatchSelections({});
     setItems(
       items.map(
         item =>
@@ -891,6 +792,8 @@ export default function StockFlow({ type, user }) {
   };
 
   const deleteItem = (id) => {
+    setPendingMatchReview(null);
+    setMatchSelections({});
     setItems(
       items.filter(
         item =>
@@ -900,19 +803,12 @@ export default function StockFlow({ type, user }) {
   };
 
   const addItem = () => {
-    const newId =
-      items.length > 0
-        ? Math.max(
-          ...items.map(
-            i => i.id
-          )
-        ) + 1
-        : 1;
-
+    setPendingMatchReview(null);
+    setMatchSelections({});
     setItems([
       ...items,
       {
-        id: newId,
+        id: createItemId(),
         name: '',
         qty: 0,
         unit: 'pcs'
@@ -1070,6 +966,103 @@ export default function StockFlow({ type, user }) {
           </button>
         </div>
 
+        {pendingMatchReview && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
+            <section
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="product-match-review-title"
+              className="w-full max-w-3xl rounded-2xl bg-white shadow-2xl"
+            >
+              <div className="border-b border-slate-100 p-5">
+                <h2 id="product-match-review-title" className="text-lg font-bold text-slate-900">
+                  Confirm product matches
+                </h2>
+                <p className="mt-1 text-xs text-slate-500">
+                  Review every suggested match. No products, stock, transactions, or alerts are changed until you continue.
+                </p>
+              </div>
+
+              <div className="max-h-[60vh] space-y-4 overflow-y-auto p-5">
+                {pendingMatchReview.reviewItems.map((reviewItem) => {
+                  const aliasMatches = pendingMatchReview.aliasesByName.get(
+                    normalizeProductLabel(reviewItem.billName)
+                  ) || new Map();
+                  const currentMatches = pendingMatchReview.products.filter((product) =>
+                    normalizeProductLabel(product.name) === normalizeProductLabel(reviewItem.billName)
+                  );
+                  return (
+                    <div key={reviewItem.itemId} className="rounded-xl border border-slate-200 p-4">
+                      <p className="text-[10px] font-bold uppercase tracking-wide text-slate-400">Detected bill name</p>
+                      <p className="mt-0.5 text-sm font-bold text-slate-900">{reviewItem.billName}</p>
+
+                      <div className="mt-3 space-y-2">
+                        {reviewItem.candidates.map((candidate) => (
+                          <div key={`${reviewItem.itemId}-${candidate.productId}`} className="rounded-lg bg-blue-50 p-3">
+                            <p className="text-xs font-semibold text-blue-950">{candidate.productName}</p>
+                            <p className="mt-0.5 text-[11px] text-blue-800">
+                              Matched by {candidate.matchedBy === 'alias'
+                                ? <>alias <strong>“{candidate.alias}”</strong></>
+                                : candidate.matchedBy}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+
+                      <label className="mt-4 block text-xs font-semibold text-slate-700" htmlFor={`match-${reviewItem.itemId}`}>
+                        Choose the product to use
+                      </label>
+                      <select
+                        id={`match-${reviewItem.itemId}`}
+                        value={matchSelections[reviewItem.itemId] || ''}
+                        onChange={(event) => setMatchSelections((current) => ({
+                          ...current,
+                          [reviewItem.itemId]: event.target.value
+                        }))}
+                        className="input-field mt-1 w-full text-sm"
+                      >
+                        <option value="">Select a product…</option>
+                        {pendingMatchReview.products.map((product) => {
+                          const alias = aliasMatches.get(product.id);
+                          const isCurrentName = currentMatches.some((match) => match.id === product.id);
+                          const reason = isCurrentName
+                            ? 'current product name'
+                            : alias
+                              ? `alias “${alias}”`
+                              : 'another existing product';
+                          return (
+                            <option key={product.id} value={product.id}>
+                              {product.name} — {reason}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-col-reverse justify-end gap-2 border-t border-slate-100 p-5 sm:flex-row">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingMatchReview(null);
+                    setMatchSelections({});
+                    setIsSubmitting(false);
+                  }}
+                  className="rounded-lg bg-slate-100 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-200"
+                >Cancel processing</button>
+                <button
+                  type="button"
+                  disabled={!pendingMatchReview.reviewItems.every((reviewItem) => matchSelections[reviewItem.itemId]) || isSubmitting}
+                  onClick={handleConfirm}
+                  className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                >Confirm matches and continue</button>
+              </div>
+            </section>
+          </div>
+        )}
+
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           {/* Left extracted items form */}
           <div className="lg:col-span-2 space-y-4">
@@ -1083,7 +1076,11 @@ export default function StockFlow({ type, user }) {
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => setItems(items.map(i => ({ ...i, price: '' })))}
+                      onClick={() => {
+                        setPendingMatchReview(null);
+                        setMatchSelections({});
+                        setItems(items.map(i => ({ ...i, price: '' })));
+                      }}
                       className="text-[10px] font-semibold text-slate-500 hover:text-red-600 hover:underline cursor-pointer"
                       title="Clear price column for all items"
                     >
@@ -1121,8 +1118,9 @@ export default function StockFlow({ type, user }) {
                       <div className="w-24">
                         <input
                           type="number"
-                          value={item.qty}
-                          onChange={(e) => updateItem(item.id, 'qty', parseInt(e.target.value) || 0)}
+                          step="any"
+                          value={item.qty ?? ''}
+                          onChange={(e) => updateItem(item.id, 'qty', e.target.value)}
                           className={`input-field py-1.5 text-xs placeholder-slate-400 text-center ${item.isAmbiguous ? 'border-amber-500 bg-amber-50/40 text-amber-900 font-bold focus:ring-amber-500' : ''}`}
                           placeholder="Qty"
                         />
@@ -1194,7 +1192,7 @@ export default function StockFlow({ type, user }) {
               {/* Footer inside the card */}
               <div className="p-4 border-t border-slate-100 bg-slate-50 flex justify-end gap-3">
                 <button 
-                  onClick={() => { setBillImageUrl(null); setBillFileType(null); setStep(1); setIsSubmitting(false); }} 
+                  onClick={() => { setPendingMatchReview(null); setMatchSelections({}); setBillImageUrl(null); setBillFileType(null); setStep(1); setIsSubmitting(false); }}
                   className="btn-secondary text-xs"
                 >
                   Cancel
@@ -1240,7 +1238,21 @@ export default function StockFlow({ type, user }) {
         <CheckCircle2 className="w-8 h-8 text-green-600" />
       </div>
       <h2 className="text-2xl font-bold text-slate-900 font-heading">Stock {isAdd ? 'updated' : 'deducted'} successfully!</h2>
-      <p className="text-slate-400 text-xs mt-2">Redirecting you back to the dashboard...</p>
+      {completionSaveError ? (
+        <>
+          <p className="mt-3 max-w-sm text-xs text-amber-700">{completionSaveError}</p>
+          <button
+            type="button"
+            onClick={handleConfirm}
+            disabled={isSubmitting}
+            className="btn-primary mt-5 text-xs disabled:opacity-50"
+          >
+            {isSubmitting ? 'Checking saved result…' : 'Retry exact request safely'}
+          </button>
+        </>
+      ) : (
+        <p className="text-slate-400 text-xs mt-2">Redirecting you back to the dashboard...</p>
+      )}
     </div>
   );
 }

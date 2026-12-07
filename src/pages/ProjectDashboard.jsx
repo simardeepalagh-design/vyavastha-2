@@ -9,7 +9,7 @@ import {
   Search, ArrowUpDown, Check, X, Edit2, Trash2,
   Download, Plus, BarChart3, HelpCircle, Bell,
   ShieldCheck, FileText, Image as ImageIcon, UploadCloud,
-  ChevronRight, Calendar, Sliders
+  ChevronRight, Calendar, Sliders, PencilLine
 } from 'lucide-react';
 import { stockMovementData } from '../data';
 import { supabase } from '../supabase';
@@ -47,6 +47,111 @@ export default function ProjectDashboard({ user }) {
   const [thresholdModalItem, setThresholdModalItem] = useState(null);
   const [newThresholdInput, setNewThresholdInput] = useState('');
   const [isSavingThreshold, setIsSavingThreshold] = useState(false);
+  const [renamingProduct, setRenamingProduct] = useState(null);
+  const [newProductName, setNewProductName] = useState('');
+  const [isRenamingProduct, setIsRenamingProduct] = useState(false);
+  const [renameMessage, setRenameMessage] = useState('');
+  const [renameRefreshWarning, setRenameRefreshWarning] = useState('');
+  const [renameError, setRenameError] = useState('');
+  const [renameConflictMatches, setRenameConflictMatches] = useState([]);
+  const [renameConfirmationOpen, setRenameConfirmationOpen] = useState(false);
+
+  const handleRequestRenameConfirmation = () => {
+    const normalizedName = newProductName.trim().replace(/\s+/g, ' ');
+    if (!normalizedName) {
+      setRenameError('Enter a product name.');
+      return;
+    }
+    setNewProductName(normalizedName);
+    setRenameError('');
+    setRenameConfirmationOpen(true);
+  };
+
+  const handleRenameProduct = async () => {
+    if (!renamingProduct || !currentProject?.id || isRenamingProduct) return;
+    const normalizedName = newProductName.trim().replace(/\s+/g, ' ');
+    if (!normalizedName) {
+      setRenameError('Enter a product name.');
+      return;
+    }
+
+    setRenameError('');
+    setRenameMessage('');
+    setRenameRefreshWarning('');
+    setRenameConflictMatches([]);
+    setIsRenamingProduct(true);
+    try {
+      const { error } = await supabase.rpc('rename_product', {
+        p_product_id: renamingProduct.id,
+        p_new_name: normalizedName
+      });
+      if (error) throw error;
+    } catch (err) {
+      console.error('Product rename failed:', err);
+      const message = err.message || 'Please try again.';
+      if (err.code === '42883' || err.code === 'PGRST202') {
+        setRenameError('Product renaming is unavailable until the required Supabase rename function migration is applied.');
+      } else if (err.code === '42P01' || err.code === 'PGRST205') {
+        setRenameError('Product alias support is unavailable until the product_aliases migration is applied.');
+      } else if (/42501|permission/i.test(`${err.code || ''} ${message}`)) {
+        setRenameError("You don't have permission to rename products in this project.");
+      } else if (/23505|already|conflict|duplicate/i.test(`${err.code || ''} ${message}`)) {
+        const requestedName = normalizedName.toLowerCase();
+        let productsResult;
+        let aliasesResult;
+        try {
+          [productsResult, aliasesResult] = await Promise.all([
+            supabase.from('products').select('id, name').eq('project_id', currentProject.id),
+            supabase.from('product_aliases').select('product_id, alias').eq('project_id', currentProject.id)
+          ]);
+        } catch (lookupError) {
+          console.error('Could not inspect rename conflict:', lookupError);
+          setRenameError('The name conflicts with an existing product or alias in this project.');
+          setIsRenamingProduct(false);
+          return;
+        }
+        if (productsResult.error || aliasesResult.error) {
+          setRenameError('The name conflicts with an existing product or alias in this project.');
+          setIsRenamingProduct(false);
+          return;
+        }
+        const productMatches = (productsResult.data || []).filter((product) =>
+          product.name.trim().replace(/\s+/g, ' ').toLowerCase() === requestedName
+        );
+        const aliasProductIds = (aliasesResult.data || [])
+          .filter((alias) => alias.alias.trim().replace(/\s+/g, ' ').toLowerCase() === requestedName)
+          .map((alias) => alias.product_id);
+        const matchingIds = new Set([...productMatches.map((product) => product.id), ...aliasProductIds]);
+        const conflictMatches = (productsResult.data || []).filter((product) => matchingIds.has(product.id));
+        setRenameConflictMatches(conflictMatches);
+        setRenameError(productMatches.length
+          ? 'A product with this name already exists in this project.'
+          : aliasProductIds.length
+            ? 'This name is already linked to another product as an alias.'
+            : 'That name conflicts with a product or alias in this project.');
+      } else {
+        setRenameError('This product could not be renamed. Please try again.');
+      }
+      setIsRenamingProduct(false);
+      return;
+    }
+
+    setRenameMessage(`Renamed to “${normalizedName}”.`);
+    setRenamingProduct(null);
+    setRenameConfirmationOpen(false);
+    setNewProductName('');
+    try {
+      const refreshed = await fetchDashboardData(true);
+      if (!refreshed) {
+        setRenameRefreshWarning('The product was renamed successfully, but the inventory list could not be refreshed. Reload the dashboard to see the updated name.');
+      }
+    } catch (refreshError) {
+      console.error('Dashboard refresh after product rename failed:', refreshError);
+      setRenameRefreshWarning('The product was renamed successfully, but the inventory list could not be refreshed. Reload the dashboard to see the updated name.');
+    } finally {
+      setIsRenamingProduct(false);
+    }
+  };
 
   const handleStartEditRow = (item) => {
     setEditingProductId(item.id);
@@ -236,26 +341,25 @@ export default function ProjectDashboard({ user }) {
   const [searchTerm, setSearchTerm] = useState('');
 
   // Dashboard data fetching
-  const fetchDashboardData = useCallback(async () => {
-    if (!currentProject?.id) return;
+  const fetchDashboardData = useCallback(async (reportFailure = false) => {
+    if (!currentProject?.id) return false;
     
     try {
-      const [
-        { data: products },
-        { data: stock },
-        { data: transactions },
-        { data: alertsData }
-      ] = await Promise.all([
+      const [productsResult, stockResult, transactionsResult, alertsResult] = await Promise.all([
         supabase.from('products').select('*').eq('project_id', currentProject.id),
         supabase.from('stock').select('*').eq('project_id', currentProject.id),
         supabase.from('transactions').select('*').eq('project_id', currentProject.id),
         supabase.from('alerts').select('*').eq('project_id', currentProject.id).eq('status', 'active')
       ]);
 
-      const prods = products || [];
-      const stks = stock || [];
-      const txns = transactions || [];
-      const alrts = alertsData || [];
+      const queryError = [productsResult, stockResult, transactionsResult, alertsResult]
+        .find((result) => result.error)?.error;
+      if (queryError && reportFailure) throw queryError;
+
+      const prods = productsResult.data || [];
+      const stks = stockResult.data || [];
+      const txns = transactionsResult.data || [];
+      const alrts = alertsResult.data || [];
 
       const stockTableData = stks.map(s => {
         const p = prods.find(p => p.id === s.product_id) || {};
@@ -341,8 +445,10 @@ export default function ProjectDashboard({ user }) {
           totalValue: formattedVal
         }
       });
+      return !queryError;
     } catch (err) {
       console.error('Error fetching dashboard data:', err);
+      return false;
     }
   }, [currentProject?.id]);
 
@@ -688,6 +794,8 @@ export default function ProjectDashboard({ user }) {
             <div>
               <h2 className="text-base font-bold text-slate-800 font-heading">Current Stock</h2>
               <p className="text-xs text-slate-400">View current quantities and alert thresholds for this warehouse</p>
+              {renameMessage && <p role="status" className="text-xs text-green-700 mt-1">{renameMessage}</p>}
+              {renameRefreshWarning && <p role="status" className="text-xs text-amber-700 mt-1">{renameRefreshWarning}</p>}
             </div>
             <div className="relative">
               <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
@@ -804,6 +912,24 @@ export default function ProjectDashboard({ user }) {
                           >
                             <Sliders className="w-3.5 h-3.5" />
                           </button>
+                          {(user?.role === 'admin' || (user?.role === 'manager' && user.project_id === currentProject?.id)) && (
+                            <button
+                              onClick={() => {
+                                setRenameError('');
+                                setRenameMessage('');
+                                setRenameRefreshWarning('');
+                                setRenameConflictMatches([]);
+                                setRenameConfirmationOpen(false);
+                                setRenamingProduct(item);
+                                setNewProductName(item.name);
+                              }}
+                              className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors cursor-pointer"
+                              title={`Rename ${item.name}`}
+                              aria-label={`Rename ${item.name}`}
+                            >
+                              <PencilLine className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           <button
                             onClick={() => handleStartEditRow(item)}
                             className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors cursor-pointer"
@@ -870,6 +996,83 @@ export default function ProjectDashboard({ user }) {
                 </div>
               </div>
               <ChevronRight className="w-4 h-4 text-slate-400" />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {renamingProduct && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
+            <h3 className="text-base font-bold text-slate-900">{renameConfirmationOpen ? 'Confirm product rename' : 'Rename product'}</h3>
+            {!renameConfirmationOpen ? (
+              <>
+                <p className="mt-1 text-xs text-slate-500">Stock and transaction history stay with this product.</p>
+                <p className="mt-4 rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                  Current name: <strong className="text-slate-800">{renamingProduct.name}</strong>
+                </p>
+                <label htmlFor="new-product-name" className="mt-4 block text-xs font-semibold text-slate-600">New product name</label>
+                <input
+                  id="new-product-name"
+                  autoFocus
+                  value={newProductName}
+                  onChange={(event) => setNewProductName(event.target.value)}
+                  onKeyDown={(event) => { if (event.key === 'Enter') handleRequestRenameConfirmation(); }}
+                  className="input-field mt-1 w-full"
+                  maxLength={200}
+                />
+              </>
+            ) : (
+              <div className="mt-4 space-y-3 text-xs">
+                <p className="rounded-lg bg-slate-50 px-3 py-2 text-slate-700">
+                  Rename <strong>{renamingProduct.name}</strong> to <strong>{newProductName}</strong>?
+                </p>
+                <p className="rounded-lg border border-blue-100 bg-blue-50 px-3 py-2 leading-relaxed text-blue-800">
+                  The previous name, “{renamingProduct.name}”, will be retained as an alias for future bill scanning. Stock and transaction history will remain linked to this product.
+                </p>
+              </div>
+            )}
+            {renameError && <p role="alert" className="mt-2 text-xs text-red-700">{renameError}</p>}
+            {renameConflictMatches.length > 0 && (
+              <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3">
+                <p className="text-xs font-semibold text-amber-900">Existing product to inspect</p>
+                {renameConflictMatches.map((product) => (
+                  <div key={product.id} className="mt-2 flex items-center justify-between gap-3 text-xs">
+                    <span className="text-amber-900">{product.name}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRenamingProduct(null);
+                        setActiveTab('inventory');
+                        setSearchTerm(product.name);
+                      }}
+                      className="font-semibold text-blue-700 underline"
+                    >Review</button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  if (renameConfirmationOpen) {
+                    setRenameConfirmationOpen(false);
+                    setRenameError('');
+                  } else {
+                    setRenamingProduct(null);
+                    setRenameError('');
+                  }
+                }}
+                disabled={isRenamingProduct}
+                className="rounded-lg bg-slate-100 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-200 disabled:opacity-50"
+              >{renameConfirmationOpen ? 'Back' : 'Cancel'}</button>
+              <button
+                type="button"
+                onClick={renameConfirmationOpen ? handleRenameProduct : handleRequestRenameConfirmation}
+                disabled={isRenamingProduct}
+                className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+              >{isRenamingProduct ? 'Saving…' : renameConfirmationOpen ? 'Confirm and Save Changes' : 'Save Changes'}</button>
             </div>
           </div>
         </div>
